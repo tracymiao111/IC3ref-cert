@@ -22,9 +22,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 *********************************************************************/
 
 #include <algorithm>
+#include <fstream>
 #include <iostream>
 #include <set>
 #include <sys/times.h>
+
+extern "C" {
+#include "aiger.h"
+}
 
 #include "IC3.h"
 #include "Solver.h"
@@ -128,14 +133,106 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 namespace IC3 {
 
+  static void appendLatchState(const Model & model,
+                               const LitVec & latches,
+                               std::string & witness) {
+    LitVec ordered = latches;
+    sort(ordered.begin(), ordered.end(),
+         [](Minisat::Lit a, Minisat::Lit b) {
+           return Minisat::var(a) < Minisat::var(b);
+         });
+    size_t latIdx = 0;
+    for (VarVec::const_iterator it = model.beginLatches();
+         it != model.endLatches(); ++it) {
+      Minisat::Var v = it->var();
+      if (latIdx < ordered.size() && v == Minisat::var(ordered[latIdx])) {
+        witness.push_back(Minisat::sign(ordered[latIdx]) ? '0' : '1');
+        ++latIdx;
+      }
+      else {
+        witness.push_back('x');
+      }
+    }
+    witness.push_back('\n');
+  }
+
+  static void appendInitialStateWithDontCares(const Model & model,
+                                              std::string & witness) {
+    appendLatchState(model, model.getInitLits(), witness);
+  }
+
+  static void appendInputsVector(const Model & model,
+                                 const LitVec & inputs,
+                                 std::string & witness) {
+    const size_t numInputs =
+      (size_t) (model.endInputs() - model.beginInputs());
+    std::vector<char> vals(numInputs, '0');
+    const size_t base = (size_t) model.beginInputs()->var();
+    for (const auto & lit : inputs) {
+      const size_t v = (size_t) Minisat::var(lit);
+      if (v >= base && v < base + numInputs) {
+        vals[v - base] = Minisat::sign(lit) ? '0' : '1';
+      }
+    }
+    for (char c : vals) witness.push_back(c);
+    witness.push_back('\n');
+  }
+
+  static std::string witnessHeader(const Model & model) {
+    std::string header = "1\nb";
+    header.append(std::to_string(model.propertyIndex()));
+    header.push_back('\n');
+    return header;
+  }
+
+  static void writeWitnessToFile(const std::string & content,
+                                 const std::string & path) {
+    std::ofstream witnessFile(path.c_str(), std::ios::out | std::ios::trunc);
+    if (witnessFile)
+      witnessFile << content;
+  }
+
+  static void collectLatchAssignment(const Model & model,
+                                     Minisat::Solver & slv,
+                                     LitVec & out) {
+    out.clear();
+    for (VarVec::const_iterator i = model.beginLatches();
+         i != model.endLatches(); ++i) {
+      Minisat::Var v = i->var();
+      Minisat::lbool val = slv.modelValue(v);
+      if (val != Minisat::l_Undef)
+        out.push_back(i->lit(val == Minisat::l_False));
+    }
+  }
+
+  static void collectInputAssignment(Model & model,
+                                     Minisat::Solver & slv,
+                                     LitVec & out,
+                                     bool primed = false) {
+    out.clear();
+    for (VarVec::const_iterator i = model.beginInputs();
+         i != model.endInputs(); ++i) {
+      Minisat::Var v = primed ? model.primeVar(*i).var() : i->var();
+      Minisat::lbool val = slv.modelValue(v);
+      if (val == Minisat::l_Undef)
+        val = Minisat::l_False;
+      out.push_back(i->lit(val == Minisat::l_False));
+    }
+  }
+
   class IC3 {
+    struct Frame;
   public:
     IC3(Model & _model) :
-      verbose(0), random(false), model(_model), k(1), nextState(0),
+      verbose(0), random(false), certificateFile("certificate.aag"),
+      counterexampleFile("counterexample.sat"), certificateDumped(false),
+      dumpCounterexampleEnabled(true), dumpCertificateEnabled(true),
+      model(_model), k(1), nextState(0),
       litOrder(), slimLitOrder(),
       numLits(0), numUpdates(0), maxDepth(1), maxCTGs(3),
       maxJoins(1<<20), micAttempts(3), cexState(0), nQuery(0), nCTI(0), nCTG(0),
-      nmic(0), satTime(0), nCoreReduced(0), nAbortJoin(0), nAbortMic(0)
+      nmic(0), satTime(0), nCoreReduced(0), nAbortJoin(0), nAbortMic(0),
+      currNewAigMaxVar(0)
     {
       slimLitOrder.heuristicLitOrder = &litOrder;
 
@@ -172,22 +269,56 @@ namespace IC3 {
       }
     }
 
-    // Follows and prints chain of states from cexState forward.
-   void printWitness() {
-      if (cexState != 0) {
-        size_t curr = cexState;
-        while (curr) {
-          cout << stringOfLitVec(state(curr).inputs) 
-               << stringOfLitVec(state(curr).latches) << endl;
-          curr = state(curr).successor;
-        }
+    void setOutputPaths(const std::string & cexPath,
+                        const std::string & certPath) {
+      counterexampleFile = cexPath;
+      certificateFile = certPath;
+    }
+
+    void setDumpFlags(bool dumpCex, bool dumpCert) {
+      dumpCounterexampleEnabled = dumpCex;
+      dumpCertificateEnabled = dumpCert;
+      if (!dumpCertificateEnabled)
+        certificateDumped = true;
+    }
+
+    // Dump counterexample in aigsim witness format.
+    void dumpCounterexampleWitness() {
+      if (cexState == 0) return;
+      if (!dumpCounterexampleEnabled) return;
+      std::string witness = witnessHeader(model);
+      appendInitialStateWithDontCares(model, witness);
+      size_t curr = cexState;
+      while (curr) {
+        appendInputsVector(model, state(curr).inputs, witness);
+        curr = state(curr).successor;
       }
+      if (!currBadInput.empty())
+        appendInputsVector(model, currBadInput, witness);
+      witness.append(".\n");
+      writeWitnessToFile(witness, counterexampleFile);
+      if (verbose > 0)
+        cerr << "c counterexample written to " << counterexampleFile << endl;
+    }
+
+    // Dump inductive invariant as certifaiger witness.
+    void dumpCertificate(const Frame & frame) {
+      if (!dumpCertificateEnabled) return;
+      buildCertifaiger(frame);
+      certificateDumped = true;
+      if (verbose > 0)
+        cerr << "c certificate written to " << certificateFile << endl;
     }
 
   private:
 
     int verbose; // 0: silent, 1: stats, 2: all
     bool random;
+    std::string certificateFile;
+    std::string counterexampleFile;
+    bool certificateDumped;
+    bool dumpCounterexampleEnabled;
+    bool dumpCertificateEnabled;
 
     string stringOfLitVec(const LitVec & vec) {
       stringstream ss;
@@ -212,6 +343,7 @@ namespace IC3 {
     };
     vector<State> states;
     size_t nextState;
+    LitVec currBadInput;
     // WARNING: do not keep reference across newState() calls
     State & state(size_t sti) { return states[sti-1]; }
     size_t newState() {
@@ -383,6 +515,8 @@ namespace IC3 {
       // create state
       size_t st = newState();
       state(st).successor = succ;
+      if (succ == 0 && !currBadInput.empty())
+        currBadInput.clear();
       MSLitVec assumps;
       assumps.capacity(1 + 2 * (model.endInputs()-model.beginInputs())
                        + (model.endLatches()-model.beginLatches()));
@@ -401,20 +535,27 @@ namespace IC3 {
       // extract and assert primary inputs
       for (VarVec::const_iterator i = model.beginInputs(); 
            i != model.endInputs(); ++i) {
-        Minisat::lbool val = fr.consecution->modelValue(i->var());
-        if (val != Minisat::l_Undef) {
-          Minisat::Lit pi = i->lit(val == Minisat::l_False);
-          state(st).inputs.push_back(pi);  // record full inputs
+        Minisat::lbool rawVal = fr.consecution->modelValue(i->var());
+        Minisat::lbool val = rawVal;
+        if (val == Minisat::l_Undef)
+          val = Minisat::l_False;
+        Minisat::Lit pi = i->lit(val == Minisat::l_False);
+        state(st).inputs.push_back(pi);  // record full inputs
+        if (rawVal != Minisat::l_Undef)
           assumps.push(pi);
-        }
       }
       // some properties include inputs, so assert primed inputs after        
       for (VarVec::const_iterator i = model.beginInputs(); 
            i != model.endInputs(); ++i) {
-        Minisat::lbool pval = 
+        Minisat::lbool rawPval = 
           fr.consecution->modelValue(model.primeVar(*i).var());
-        if (pval != Minisat::l_Undef)
-          assumps.push(model.primeLit(i->lit(pval == Minisat::l_False)));
+        if (rawPval != Minisat::l_Undef)
+          assumps.push(model.primeLit(i->lit(rawPval == Minisat::l_False)));
+        Minisat::lbool pval = rawPval;
+        if (pval == Minisat::l_Undef)
+          pval = Minisat::l_False;
+        if (succ == 0)
+          currBadInput.push_back(i->lit(pval == Minisat::l_False));
       }
       int sz = assumps.size();
       // extract and assert latches
@@ -723,6 +864,77 @@ namespace IC3 {
       }
     }
 
+    // cube = (l1 * l2* ... ) => andi = (...(((l1 * l2) * l3) * l4) ... )
+    void aigerAndsOfCube(aiger * aig, const LitVec & cube) {
+      if (cube.size() > 1) {
+        for (size_t i = 0; i < cube.size() - 1; ++i) {
+          ++currNewAigMaxVar;
+          unsigned lhs = 2 * currNewAigMaxVar;
+          unsigned rhs0 = (i == 0) ? (unsigned) Minisat::toInt(cube[i])
+                                   : 2 * (currNewAigMaxVar - 1);
+          unsigned rhs1 = (unsigned) Minisat::toInt(cube[i + 1]);
+          aiger_add_and(aig, lhs, rhs0, rhs1);
+        }
+        cubeAnds.push_back(Minisat::mkLit(currNewAigMaxVar, false));
+      }
+      else if (cube.size() == 1) {
+        cubeAnds.push_back(cube[0]);
+      }
+    }
+
+    // error + and1 + and2 + ... (strengthening property)
+    void finalBigOr(aiger * aig) {
+      if (!cubeAnds.empty()) {
+        ++currNewAigMaxVar;
+        aiger_add_and(aig, 2 * currNewAigMaxVar,
+                      Minisat::toInt(~model.error()),
+                      Minisat::toInt(~cubeAnds[0])); // OR (negate operands/output)
+
+        if (cubeAnds.size() > 1) {
+          for (size_t i = 0; i < cubeAnds.size() - 1; ++i) {
+            ++currNewAigMaxVar;
+            aiger_add_and(aig, 2 * currNewAigMaxVar, 2 * (currNewAigMaxVar - 1),
+                          Minisat::toInt(~cubeAnds[i + 1]));
+          }
+        }
+        aiger_add_output(aig, 2 * currNewAigMaxVar + 1, "O_cert"); //negated OR
+      }
+      else
+        aiger_add_output(aig, Minisat::toInt(model.error()), "one_inductive");
+    }
+
+    // Build certifaiger witness from inductive frame.
+    void buildCertifaiger(const Frame & frame) {
+      cubeAnds.clear();
+      currNewAigMaxVar = model.getAigMaxVar();
+      aiger * aig = aiger_init();
+      for (VarVec::const_iterator i = model.beginInputs(); i != model.endInputs(); ++i) {
+        aiger_add_input(aig, Minisat::toInt(i->lit(false)), i->name().c_str());
+      }
+      for (VarVec::const_iterator i = model.beginLatches(); i != model.endLatches(); ++i) {
+        aiger_add_latch(aig, Minisat::toInt(i->lit(false)),
+                        Minisat::toInt(model.nextStateFn(*i)), i->name().c_str());
+      }
+      for (AigVec::const_iterator a = model.beginAnds(); a != model.endAnds(); ++a) {
+        aiger_add_and(aig, Minisat::toInt(a->lhs),
+                      Minisat::toInt(a->rhs0), Minisat::toInt(a->rhs1));
+      }
+      for (size_t i = frame.k; i < frames.size(); ++i) {
+        const Frame & fr = frames[i];
+        for (CubeSet::const_iterator j = fr.borderCubes.begin();
+             j != fr.borderCubes.end(); ++j) {
+          aigerAndsOfCube(aig, *j);
+        }
+      }
+
+      finalBigOr(aig);
+
+      aiger_check(aig);
+      aiger_open_and_write_to_file(aig, certificateFile.c_str());
+      aiger_reset(aig);
+      cubeAnds.clear();
+    }
+
     // Propagates clauses forward using induction.  If any frame has
     // all of its clauses propagated forward, then two frames' clause
     // sets agree; hence those clause sets are inductive
@@ -773,8 +985,11 @@ namespace IC3 {
         }
         if (verbose > 1)
           cout << i << " " << ckeep << " " << cprop << " " << cdrop << endl;
-        if (fr.borderCubes.empty())
+        if (fr.borderCubes.empty()) {
+          if (!certificateDumped)
+            dumpCertificate(fr);
           return true;
+        }
       }
       // 3. simplify frames
       for (size_t i = trivial ? k : 1; i <= k+1; ++i)
@@ -786,6 +1001,8 @@ namespace IC3 {
     int nQuery, nCTI, nCTG, nmic;
     clock_t startTime, satTime;
     int nCoreReduced, nAbortJoin, nAbortMic;
+    size_t currNewAigMaxVar;
+    vector<Minisat::Lit> cubeAnds;
     clock_t time() {
       struct tms t;
       times(&t);
@@ -814,26 +1031,63 @@ namespace IC3 {
       if (numUpdates) cout << ". Avg lits/cls: " << numLits / numUpdates << endl;
     }
 
-    friend bool check(Model &, int, bool, bool);
+    friend bool check(Model &, int, bool, bool, bool, bool);
 
   };
 
   // IC3 does not check for 0-step and 1-step reachability, so do it
   // separately.
-  bool baseCases(Model & model) {
+  bool baseCases(Model & model, const std::string & counterexamplePath, bool dumpCounterexample) {
     Minisat::Solver * base0 = model.newSolver();
     model.loadInitialCondition(*base0);
     model.loadError(*base0);
     bool rv = base0->solve(model.error());
+    if (rv) {
+      if (dumpCounterexample) {
+        LitVec latchVals, inputVals, primedInputs;
+        collectLatchAssignment(model, *base0, latchVals);
+        collectInputAssignment(model, *base0, inputVals);
+        collectInputAssignment(model, *base0, primedInputs, true);
+        std::string witness = witnessHeader(model);
+        if (!latchVals.empty())
+          appendLatchState(model, latchVals, witness);
+        else
+          appendInitialStateWithDontCares(model, witness);
+        appendInputsVector(model, inputVals, witness);
+        appendInputsVector(model, primedInputs, witness);
+        witness.append(".\n");
+        writeWitnessToFile(witness, counterexamplePath);
+      }
+      delete base0;
+      return false;
+    }
     delete base0;
-    if (rv) return false;
 
     Minisat::Solver * base1 = model.newSolver();
     model.loadInitialCondition(*base1);
     model.loadTransitionRelation(*base1);
     rv = base1->solve(model.primedError());
+    if (rv) {
+      if (dumpCounterexample) {
+        LitVec inputs, primedInputs;
+        LitVec latchVals;
+        collectInputAssignment(model, *base1, inputs);
+        collectInputAssignment(model, *base1, primedInputs, true);
+        collectLatchAssignment(model, *base1, latchVals);
+        std::string witness = witnessHeader(model);
+        if (!latchVals.empty())
+          appendLatchState(model, latchVals, witness);
+        else
+          appendInitialStateWithDontCares(model, witness);
+        appendInputsVector(model, inputs, witness);
+        appendInputsVector(model, primedInputs, witness);
+        witness.append(".\n");
+        writeWitnessToFile(witness, counterexamplePath);
+      }
+      delete base1;
+      return false;
+    }
     delete base1;
-    if (rv) return false;
 
     model.lockPrimes();
 
@@ -841,10 +1095,14 @@ namespace IC3 {
   }
 
   // External function to make the magic happen.
-  bool check(Model & model, int verbose, bool basic, bool random) {
-    if (!baseCases(model))
+  bool check(Model & model, int verbose, bool basic, bool random, bool dumpWitness, bool dumpCertificate) {
+    const std::string counterexamplePath("counterexample.sat");
+    const std::string certificatePath("certificate.aag");
+    if (!baseCases(model, counterexamplePath, dumpWitness))
       return false;
     IC3 ic3(model);
+    ic3.setOutputPaths(counterexamplePath, certificatePath);
+    ic3.setDumpFlags(dumpWitness, dumpCertificate);
     ic3.verbose = verbose;
     if (basic) {
       ic3.maxDepth = 0;
@@ -853,7 +1111,7 @@ namespace IC3 {
     }
     if (random) ic3.random = true;
     bool rv = ic3.check();
-    if (!rv && verbose > 1) ic3.printWitness();
+    if (!rv) ic3.dumpCounterexampleWitness();
     if (verbose) ic3.printStats();
     return rv;
   }

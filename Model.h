@@ -94,12 +94,12 @@ public:
   Model(vector<Var> _vars, 
         size_t _inputs, size_t _latches, size_t _reps, 
         LitVec _init, LitVec _constraints, LitVec _nextStateFns, 
-        Minisat::Lit _err, AigVec _aig) :
+        Minisat::Lit _err, AigVec _aig, unsigned int _propertyIndex) :
     vars(_vars), 
     inputs(_inputs), latches(_latches), reps(_reps),
     primes(_vars.size()), primesUnlocked(true), aig(_aig),
     init(_init), constraints(_constraints), nextStateFns(_nextStateFns),
-    _error(_err), inits(NULL), sslv(NULL)
+    _error(_err), propIndex(_propertyIndex), inits(NULL), sslv(NULL)
   {
     // create primed inputs and latches in known region of vars
     for (size_t i = inputs; i < reps; ++i) {
@@ -186,8 +186,17 @@ public:
   Minisat::Lit error() const { return _error; }
   Minisat::Lit primedError() const { return _primedError; }
 
+  unsigned int propertyIndex() const { return propIndex; }
+
   // Invariant constraints
   const LitVec & invariantConstraints() { return constraints; }
+
+  const LitVec & getInitLits() const { return init; }
+
+  size_t getAigMaxVar() const;
+
+  AigVec::const_iterator beginAnds() const { return aig.begin(); }
+  AigVec::const_iterator endAnds() const { return aig.end(); }
 
   // Creates a Solver and initializes its variables to maintain
   // alignment with the Model's variables.
@@ -222,6 +231,7 @@ private:
   const AigVec aig;
   const LitVec init, constraints, nextStateFns;
   const Minisat::Lit _error;
+  const unsigned int propIndex;
   Minisat::Lit _primedError;
 
   typedef size_t TRMapKey;

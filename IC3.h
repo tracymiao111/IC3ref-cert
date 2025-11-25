@@ -28,10 +28,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 namespace IC3 {
 
-  bool check(Model & model, 
+  bool check(Model & model,
              int verbose = 0,       // 0: silent, 1: stats, 2: informative
              bool basic = false,    // simple inductive generalization
-             bool random = false);  // random runs for statistical profiling
+             bool random = false,   // random runs for statistical profiling
+             bool dumpWitness = true,   // write counterexample traces
+             bool dumpCertificate = true); // write safe certificates
 
 }
 

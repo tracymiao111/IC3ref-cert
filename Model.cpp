@@ -318,5 +318,12 @@ Model * modelFromAiger(aiger * aig, unsigned int propertyIndex) {
   return new Model(vars, 
                    offset += 1, offset += aig->num_inputs, 
                    offset + aig->num_latches,
-                   init, constraints, nextStateFns, err, aigv);
+                   init, constraints, nextStateFns, err, aigv, propertyIndex);
+}
+
+size_t Model::getAigMaxVar() const {
+  if (!aig.empty())
+    return (size_t) Minisat::var(aig.back().lhs);
+  // fall back to largest unprimed variable index
+  return primes ? primes - 1 : 0;
 }

@@ -33,8 +33,32 @@ Copyright 2013, Aaron R. Bradley
 
     -b: uses basic generalization
 
+    -nw / --no-witness: do not write counterexample trace (unsafe case)
+
+    -nc / --no-certificate: do not write certifaiger certificate (safe case)
+
     <property ID>: an integer specifying a property index in the AIGER
         file, which defaults to 0.  If 'B' is non-0, prefers 'B' to
         'O' (see AIGER 1.9 format).
 
     <AIGER file>: AIGER formatted file with .aig or .aag extension
+
+5. Outputs
+
+   - Unsafe: a counterexample trace is written to counterexample.sat in
+     AIGER witness format. It can be checked with aigsim:
+       ../third_party/aiger/aigsim -w -c <model.aig> counterexample.sat
+
+   - Safe: an inductive certificate is written to certificate.aag in
+     certifaiger format. It can be checked with:
+       ../third_party/certifaiger/bin/check <model.aig> certificate.aag
+
+6. Quick sanity checks (from IC3ref/)
+
+   Safe case:
+     ./IC3 < ../test_cases/6s281b35.aig
+     ../third_party/certifaiger/bin/check ../test_cases/6s281b35.aig certificate.aag
+
+   Unsafe case:
+     ./IC3 < ../test_cases/arbitrated_top_n2_w128_d16_e0.aig
+     ../third_party/aiger/aigsim -w -c ../test_cases/arbitrated_top_n2_w128_d16_e0.aig counterexample.sat

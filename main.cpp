@@ -34,6 +34,7 @@ extern "C" {
 int main(int argc, char ** argv) {
   unsigned int propertyIndex = 0;
   bool basic = false, random = false;
+  bool dumpWitness = true, dumpCertificate = true;
   int verbose = 0;
   for (int i = 1; i < argc; ++i) {
     if (string(argv[i]) == "-v")
@@ -51,6 +52,12 @@ int main(int argc, char ** argv) {
     else if (string(argv[i]) == "-b")
       // option: use basic generalization
       basic = true;
+    else if (string(argv[i]) == "--no-witness" || string(argv[i]) == "-nw")
+      // option: do not dump counterexample traces
+      dumpWitness = false;
+    else if (string(argv[i]) == "--no-certificate" || string(argv[i]) == "-nc")
+      // option: do not dump safe witness certificate
+      dumpCertificate = false;
     else
       // optional argument: set property index
       propertyIndex = (unsigned) atoi(argv[i]);
@@ -69,7 +76,7 @@ int main(int argc, char ** argv) {
   if (!model) return 0;
 
   // model check it
-  bool rv = IC3::check(*model, verbose, basic, random);
+  bool rv = IC3::check(*model, verbose, basic, random, dumpWitness, dumpCertificate);
   // print 0/1 according to AIGER standard
   cout << !rv << endl;
 
