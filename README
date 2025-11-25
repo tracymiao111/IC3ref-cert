@@ -47,7 +47,8 @@ Copyright 2013, Aaron R. Bradley
 
    - Unsafe: a counterexample trace is written to counterexample.sat in
      AIGER witness format. It can be checked with aigsim:
-       ../third_party/aiger/aigsim -w -c <model.aig> counterexample.sat
+       ../third_party/aiger/aigsim -w <model.aig> counterexample.sat
+     (use `-c` as well if you want silent checking instead of printed trace)
 
    - Safe: an inductive certificate is written to certificate.aag in
      certifaiger format. It can be checked with:
@@ -61,4 +62,18 @@ Copyright 2013, Aaron R. Bradley
 
    Unsafe case:
      ./IC3 < ../test_cases/arbitrated_top_n2_w128_d16_e0.aig
-     ../third_party/aiger/aigsim -w -c ../test_cases/arbitrated_top_n2_w128_d16_e0.aig counterexample.sat
+     ../third_party/aiger/aigsim -w ../test_cases/arbitrated_top_n2_w128_d16_e0.aig counterexample.sat
+
+7. One-shot runner
+
+   From repo root:
+     python3 run_ic3_check.py --model test_cases/6s281b35.aig
+
+   The script runs IC3, then validates with certifaiger (safe) or aigsim (unsafe).
+   Key options:
+     --ic3-args "-v -s"     Forward extra IC3 flags (quotes required if spaced)
+     --property-index N     Pick property
+     --output-dir out/      Where IC3 dumps witness/cert (default: .)
+     --skip-witness-check   Do not run aigsim on unsafe
+     --aigsim-check         Add '-c' to aigsim (silent check mode)
+     --skip-cert-check      Do not run certifaiger on safe
